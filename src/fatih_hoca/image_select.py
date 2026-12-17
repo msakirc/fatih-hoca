@@ -28,6 +28,10 @@ try:
 except Exception:  # pragma: no cover
     _EXTERNAL_GPU_VETO = 0.30
 
+# GPU busy % at/above which another workload owns the GPU. Idle desktop reads
+# 0-5%; games, renders and CUDA encodes run far above.
+_GPU_BUSY_PCT = 20
+
 
 def _snapshot():
     """Read LIVE in-process nerd_herd state via the singleton.
@@ -132,8 +136,46 @@ def _provider_available(m: ImageModelInfo, hf_available: bool | None) -> bool:
         # selection, or hoca picks local and husam's start() fails at dispatch
         # (wasted swap + retry). "Filter early, no crash."
         exe = os.getenv("CLAIR_OBSCUR_EXE", "")
-        return bool(exe) and os.path.exists(exe)
+        return bool(exe) and os.path.exists(exe) and _weights_present(m)
     return False
+
+
+# ComfyUI's model folders per weight kind (folder_paths.py: each kind also
+# accepts its legacy folder name).
+_COMFY_WEIGHT_DIRS = {
+    "checkpoint": ("checkpoints",),
+    "unet": ("diffusion_models", "unet"),
+    "text_encoder": ("text_encoders", "clip"),
+    "vae": ("vae",),
+}
+
+
+def _weights_present(m: ImageModelInfo) -> bool:
+    """Every weights file the entry names exists in the ComfyUI checkout
+    (CLAIR_OBSCUR_DIR/models/...). Same "filter early" rule as the exe check:
+    a pick whose weights are missing fails ComfyUI's prompt validation only
+    after a cold server start — on EVERY /image, since failures are per task.
+
+    Unverifiable layouts pass: no CLAIR_OBSCUR_DIR, the a1111 backend (serves
+    its own UI-selected checkpoint, the catalog's files are not applied), or
+    an extra_model_paths.yaml that can put weights anywhere."""
+    root = os.getenv("CLAIR_OBSCUR_DIR", "")
+    backend = (os.getenv("CLAIR_OBSCUR_BACKEND", "comfyui") or "comfyui").lower()
+    if not root or backend != "comfyui":
+        return True
+    if os.path.exists(os.path.join(root, "extra_model_paths.yaml")):
+        return True
+    for kind, folders in _COMFY_WEIGHT_DIRS.items():
+        fname = getattr(m, kind, "")
+        if kind == "checkpoint" and fname:
+            # paintress applies the operator's CLAIR_OBSCUR_MODEL override
+            # in place of the catalog checkpoint.
+            fname = os.getenv("CLAIR_OBSCUR_MODEL") or fname
+        if fname and not any(
+                os.path.isfile(os.path.join(root, "models", d, fname))
+                for d in folders):
+            return False
+    return True
 
 
 def _eviction_cost(m: ImageModelInfo, snap) -> float:
@@ -154,11 +196,34 @@ def _eviction_cost(m: ImageModelInfo, snap) -> float:
     if in_flight > 0:
         return _EVICTION_HUGE
     llm_loaded = bool(getattr(getattr(s, "local", None), "model_name", None))
-    qp = getattr(s, "queue_profile", None)
-    llm_queue = int(getattr(qp, "total_ready_count", 0) or 0) if qp else 0
-    if llm_loaded or llm_queue > 0:
+    if llm_loaded or _llm_ready_count(s) > 0:
         return _EVICTION_HIGH
-    return _EVICTION_LOW
+    # Nothing to evict. A GPU nobody else is using makes the cold start free
+    # (user policy 2026-12-11: prefer local then); a busy one keeps the
+    # cold-start cost so free cloud wins.
+    return 0.0 if _gpu_idle(s) else _EVICTION_LOW
+
+
+def _llm_ready_count(snap) -> int:
+    """Ready tasks that need the LLM. NOT total_ready_count: that counts the
+    image task being admitted (and mechanical tasks), which made every cold
+    local pick pay _EVICTION_HIGH in production."""
+    qp = getattr(snap, "queue_profile", None)
+    return int(getattr(qp, "llm_ready_count", 0) or 0) if qp else 0
+
+
+def _gpu_idle(snap) -> bool:
+    """No other workload on the GPU: busy % under _GPU_BUSY_PCT (the only
+    signal that works on Windows/WDDM, where per-process VRAM reads N/A), no
+    fullscreen app, no external process holding a large VRAM share. Checked
+    in EVERY load mode: "full" only means local is allowed, not that a busy
+    GPU is free."""
+    if int(getattr(snap, "gpu_utilization_pct", 0) or 0) >= _GPU_BUSY_PCT:
+        return False
+    if getattr(snap, "foreground_fullscreen", False):
+        return False
+    ext = float(getattr(snap, "external_gpu_fraction", 0.0) or 0.0)
+    return ext < _EXTERNAL_GPU_VETO
 
 
 def _warm_batch_bonus(m: ImageModelInfo, snap) -> float:
@@ -175,20 +240,29 @@ def select_image(
     remaining_budget_usd: float | None = None,
 ) -> Pick | SelectionFailure:
     # IMPORTANT: failures is a list of STRING provider/model names.
+    #
+    # failures DEMOTE, they do not exclude: a provider that already failed
+    # this task is picked only when every eligible provider has failed. The
+    # image catalog is tiny (often one usable provider), so hard exclusion
+    # turns one transient 503 into a permanently empty pool — and beckman
+    # treats an empty pool as transient availability that never advances
+    # worker_attempts, i.e. an unbounded admission loop (live 2026-12-11,
+    # /image task #1965710). Re-picking a failed provider produces a real
+    # run, so the normal retry ladder (backoff + attempt cap → DLQ) bounds it.
     failed = set(failures or [])
     snap = _effective_snapshot()
     load_mode = str(getattr(snap, "load_mode", "full") or "full")
     candidates: list[tuple[float, ImageModelInfo]] = []
+    failed_candidates: list[tuple[float, ImageModelInfo]] = []
     for m in image_catalog():
-        if m.name in failed:
-            continue
         if not _provider_available(m, hf_available):
             continue
         # Minimal load-mode = cloud-only (mirrors selector.py's
         # load_mode_minimal eligibility veto, which never fires for images
         # because select() short-circuits to select_image() first). Under
         # Minimal a local image pick would shut down the loaded llama and
-        # grab ~4.5GB VRAM. load_mode rides the merged snapshot's CLIENT
+        # grab the image model's VRAM (m.vram_mb). load_mode rides the
+        # merged snapshot's CLIENT
         # base (sidecar truth — the in-process singleton never sees /mode
         # in prod; see _effective_snapshot's seam table).
         if m.is_local and load_mode == "minimal":
@@ -213,7 +287,7 @@ def select_image(
         if m.is_local and m.vram_mb > 0:
             free_mb = int(getattr(snap, "vram_available_mb", 0) or 0)
             # Residency credit: when the image server is already RESIDENT,
-            # its own footprint (~4.5GB) is exactly the VRAM the model
+            # its own footprint (image_server_vram_mb) is VRAM the model
             # occupies — reusing it warm needs no NEW VRAM. Raw free VRAM
             # already has that footprint subtracted, so without the credit
             # image #2..N of a warm batch on the 8GB GPU always fails this
@@ -227,13 +301,22 @@ def select_image(
                 continue
         if remaining_budget_usd is not None and m.cost_per_image > remaining_budget_usd:
             continue
-        score = m.quality_rank - _eviction_cost(m, snap) + _warm_batch_bonus(m, snap)
-        candidates.append((score, m))
+        eviction = _eviction_cost(m, snap)
+        score = m.quality_rank - eviction + _warm_batch_bonus(m, snap)
+        # Local that costs nothing right now (server warm, or GPU idle with
+        # nothing to evict) outranks every cloud provider as a RULE — user
+        # policy 2026-12-11 — so re-tuning cloud quality_rank cannot undo it.
+        local_free = m.is_local and eviction == 0.0
+        (failed_candidates if m.name in failed else candidates).append(
+            (local_free, score, m))
 
+    if not candidates:
+        candidates = failed_candidates
     if not candidates:
         return SelectionFailure(reason="availability",
                                 detail="no eligible image provider")
-    candidates.sort(key=lambda t: t[0], reverse=True)
-    top_summary = "; ".join(f"{m.name}:{s:.1f}" for s, m in candidates[:5])
-    best_score, best = candidates[0]
+    candidates.sort(key=lambda t: (t[0], t[1]), reverse=True)
+    top_summary = "; ".join(f"{m.name}:{s:.1f}{'*' if free else ''}"
+                            for free, s, m in candidates[:5])
+    _, best_score, best = candidates[0]
     return Pick(model=best, min_time_seconds=0.0, score=best_score, top_summary=top_summary)

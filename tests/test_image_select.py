@@ -15,9 +15,47 @@ def test_falls_back_to_pollinations_without_token(monkeypatch):
     assert pick.model.name == "pollinations/flux"
 
 
-def test_excludes_failed_name_string():
+def test_failed_sole_provider_is_retried_not_starved(monkeypatch):
+    """failed_models means "prefer another provider", not "never again".
+
+    Live 2026-12-11 (/image task #1965710): one transient Pollinations 503
+    put pollinations/flux in failed_models; with HF and local unavailable
+    the pool came up empty on every admission tick. Beckman treats an
+    empty pool as transient availability and never advances
+    worker_attempts on it, so the task looped every ~4s forever. Re-picking
+    the failed provider lets the real retry ladder (backoff + attempt cap)
+    bound it instead."""
+    monkeypatch.delenv("CLAIR_OBSCUR_EXE", raising=False)
     pick = select_image(quality_tier="fast",
                         failures=["pollinations/flux"], hf_available=False)
+    assert isinstance(pick, Pick)
+    assert pick.model.name == "pollinations/flux"
+
+
+def test_unfailed_provider_beats_higher_quality_failed_one(monkeypatch):
+    monkeypatch.delenv("CLAIR_OBSCUR_EXE", raising=False)
+    pick = select_image(quality_tier="quality",
+                        failures=["huggingface/flux-schnell"], hf_available=True)
+    assert isinstance(pick, Pick)
+    assert pick.model.name == "pollinations/flux"
+
+
+def test_all_eligible_failed_retries_best_scoring(monkeypatch):
+    monkeypatch.delenv("CLAIR_OBSCUR_EXE", raising=False)
+    pick = select_image(quality_tier="quality",
+                        failures=["pollinations/flux", "huggingface/flux-schnell"],
+                        hf_available=True)
+    assert isinstance(pick, Pick)
+    assert pick.model.name == "huggingface/flux-schnell"
+
+
+def test_no_eligible_provider_at_all_is_still_availability_failure(monkeypatch):
+    """Failures never CREATE eligibility: a pool empty for real reasons
+    (budget/env/VRAM) still surfaces as a SelectionFailure."""
+    monkeypatch.delenv("CLAIR_OBSCUR_EXE", raising=False)
+    pick = select_image(quality_tier="fast",
+                        failures=["pollinations/flux"], hf_available=False,
+                        remaining_budget_usd=-1.0)
     assert isinstance(pick, SelectionFailure)
     assert pick.reason == "availability"
 

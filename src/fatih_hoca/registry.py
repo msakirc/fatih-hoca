@@ -211,6 +211,25 @@ class ImageModelInfo:
     tier: str = "free"
     # Carried for telemetry parity with ModelInfo (read by pick-recorder).
     litellm_name: str = ""
+    # Local diffusion profile (clair_obscur entries; empty/0 for cloud). How a
+    # checkpoint must be sampled is model knowledge, so it lives here and
+    # paintress applies it: wrong steps/cfg burn distilled checkpoints, and
+    # rendering far off native_px duplicates subjects or goes soft.
+    checkpoint: str = ""      # weights filename in the backend's checkpoint dir
+    native_px: int = 0        # trained resolution (square side); 0 = requested size
+    steps: int = 0
+    cfg: float = 0.0
+    sampler: str = ""
+    scheduler: str = ""
+    # Split-file models (FLUX.2/3 class) ship the diffusion weights, text
+    # encoder and VAE as separate files, each with its own loader, instead of
+    # one all-in-one checkpoint. ``unet`` set ⇒ split graph; ``checkpoint``
+    # is then unused.
+    unet: str = ""               # filename in models/diffusion_models
+    text_encoder: str = ""       # filename in models/text_encoders
+    text_encoder_type: str = ""  # backend loader type for it, e.g. "flux3"
+    vae: str = ""                # filename in models/vae
+    latent: str = ""             # empty-latent node; "" = the SD/SDXL default
 
     @property
     def is_local(self) -> bool:
@@ -1025,19 +1044,24 @@ def register_cloud_from_discovered(
     if discovered.sampling_defaults and not model.sampling_overrides:
         model.sampling_overrides = {"default": dict(discovered.sampling_defaults)}
     registry.register(model)
-    # Pre-populate the kill-switch registry so /dead can show provenance
-    # (source='discovery') instead of the runtime UPSERT default of
-    # 'runtime'. INSERT OR IGNORE — won't overwrite an existing row's
-    # source if mark_dead got there first (acceptable: runtime evidence
-    # is more authoritative than a passive listing).
-    try:
-        from fatih_hoca import registry_store
-        registry_store.register_model(
-            model.litellm_name, model.provider, source="discovery",
-        )
-    except Exception as e:
-        logger.debug("register_model in kill-switch failed: %s", e)
+    # In-memory only. Pre-populating the kill-switch registry (source=
+    # 'discovery', so /dead shows provenance) is a blocking SQLite write:
+    # callers batch it via persist_discovered() OFF the event loop — this
+    # function runs on the loop in cloud_refresh, and one sync write per
+    # model there deadlocked against aiosqlite writers (2026-12-14 wedge).
     return model
+
+
+def persist_discovered(models) -> None:
+    """Pre-populate the kill-switch registry for discovered cloud models in
+    one write transaction (source='discovery'). INSERT OR IGNORE — won't
+    overwrite an existing row's source if mark_dead got there first
+    (acceptable: runtime evidence is more authoritative than a passive
+    listing). Blocking write — call off the event loop."""
+    from fatih_hoca import registry_store
+    registry_store.register_models(
+        (m.litellm_name, m.provider, "discovery") for m in models if m is not None
+    )
 
 
 # ─── Provider Resolution ─────────────────────────────────────────────────────
@@ -1308,6 +1332,46 @@ class ModelRegistry:
         from fatih_hoca import registry_store
         registry_store.revive_provider(provider, actor=actor)
 
+    # ── Event-loop-safe kill-switch writes ──────────────────────────────
+    # The sync mark_dead/revive/... above block on the SQLite write lock and
+    # registry_store refuses them on an event-loop thread. Async callers use
+    # these: sibling ids are resolved on the loop (``_models`` is mutated on
+    # the loop, so it is never iterated from a worker thread) and only the
+    # store write runs in a thread.
+    async def mark_dead_async(self, identifier: str, cause: str = "404_permanent",
+                              actor: str = "auto") -> None:
+        import asyncio
+        from fatih_hoca import registry_store
+        ids = self._both_ids(identifier)
+
+        def _write():
+            for ident in ids:
+                registry_store.mark_dead(ident, cause=cause, actor=actor)
+        await asyncio.to_thread(_write)
+
+    async def revive_async(self, identifier: str, actor: str = "auto") -> None:
+        import asyncio
+        from fatih_hoca import registry_store
+        ids = self._both_ids(identifier)
+
+        def _write():
+            for ident in ids:
+                registry_store.revive(ident, actor=actor)
+        await asyncio.to_thread(_write)
+
+    async def mark_provider_dead_async(self, provider: str, cause: str = "auth",
+                                       actor: str = "auto") -> None:
+        import asyncio
+        from fatih_hoca import registry_store
+        await asyncio.to_thread(
+            registry_store.mark_provider_dead, provider, cause, actor,
+        )
+
+    async def revive_provider_async(self, provider: str, actor: str = "auto") -> None:
+        import asyncio
+        from fatih_hoca import registry_store
+        await asyncio.to_thread(registry_store.revive_provider, provider, actor)
+
     def quarantine(self, identifier: str, duration_secs: float = 60.0) -> None:
         """Quarantine a model for `duration_secs`. Keyed by name AND
         litellm_name. Selector eligibility skips quarantined models
@@ -1433,17 +1497,20 @@ class ModelRegistry:
             )
             self.register(model)
             loaded.append(model)
-            # Pre-populate the kill-switch registry so /dead shows
-            # source='yaml' on rows that originated from the catalog
-            # (vs source='runtime' from a 404 mark_dead on a never-
-            # pre-registered id). INSERT OR IGNORE — first source wins.
-            try:
-                from fatih_hoca import registry_store
-                registry_store.register_model(
-                    litellm_name, config_provider, source="yaml",
-                )
-            except Exception as e:
-                logger.debug("register_model in kill-switch failed: %s", e)
+
+        # Pre-populate the kill-switch registry so /dead shows source='yaml'
+        # on rows that originated from the catalog (vs source='runtime' from
+        # a 404 mark_dead on a never-pre-registered id). INSERT OR IGNORE —
+        # first source wins. One write transaction for the whole catalog.
+        # Blocking write: load_yaml runs inside fatih_hoca.init, which boot
+        # runs off the event loop (asyncio.to_thread).
+        try:
+            from fatih_hoca import registry_store
+            registry_store.register_models(
+                (m.litellm_name, m.provider, "yaml") for m in loaded
+            )
+        except Exception as e:
+            logger.warning("kill-switch pre-registration of yaml models failed: %s", e)
 
         # Apply YAML capability + sampling overrides
         for model_name, model_overrides in overrides.items():

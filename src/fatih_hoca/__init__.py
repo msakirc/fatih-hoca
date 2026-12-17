@@ -248,19 +248,32 @@ def init(
 
         # Register discovered cloud models BEFORE benchmark enrichment so
         # they participate in the AA match step.
-        from .registry import register_cloud_from_discovered
+        from .registry import register_cloud_from_discovered, persist_discovered
+        _discovered_models = []
         for provider, result in discovery_results.items():
             if not result.auth_ok:
                 continue
             for dm in result.models:
                 try:
-                    register_cloud_from_discovered(_registry, provider, dm)
+                    _discovered_models.append(
+                        register_cloud_from_discovered(_registry, provider, dm)
+                    )
                 except Exception as e:
                     import logging
                     logging.getLogger(__name__).warning(
                         "register_cloud_from_discovered failed for %s/%s: %s",
                         provider, getattr(dm, "litellm_name", "?"), e,
                     )
+        # Kill-switch pre-registration (source='discovery') — one write
+        # transaction. init() blocks on SQLite writes throughout; boot runs
+        # it off the event loop (src/app/run.py: asyncio.to_thread).
+        try:
+            persist_discovered(_discovered_models)
+        except Exception as e:
+            import logging
+            logging.getLogger(__name__).warning(
+                "kill-switch pre-registration of discovered models failed: %s", e,
+            )
 
         # ── Provider-level registry: key rotation + auth probe ────────
         # Discovery IS the auth probe. Use its results to:
@@ -357,9 +370,19 @@ def init(
                     len(revived), provider, ", ".join(revived[:5]),
                 )
 
-    # ── Benchmark enrichment: populate ModelInfo.benchmark_scores from cached AA data ──
+    # ── Persist TTL expiries (is_dead already reads lapsed rows as alive;
+    # this flips stored status + writes the auto_expiry audit events) ──
     import logging
     logger = logging.getLogger(__name__)
+    try:
+        from fatih_hoca import registry_store as _rs_sweep
+        _expired = _rs_sweep.sweep_expired()
+        if _expired:
+            logger.info("registry: %d expired dead ids swept alive", len(_expired))
+    except Exception as e:
+        logger.warning("registry: expiry sweep failed at init: %s", e)
+
+    # ── Benchmark enrichment: populate ModelInfo.benchmark_scores from cached AA data ──
     try:
         from src.models.benchmark.benchmark_fetcher import enrich_registry_with_benchmarks
 

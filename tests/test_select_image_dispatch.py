@@ -11,21 +11,27 @@ def test_select_needs_image_returns_image_pick(monkeypatch):
     assert pick.model.name == "pollinations/flux"
 
 
+# Normalization is observable through demotion: HF out-scores Pollinations,
+# so Pollinations is picked only if the failure entry was recognised as HF.
 def test_select_needs_image_accepts_failure_objects(monkeypatch):
-    monkeypatch.delenv("HF_TOKEN", raising=False)
+    monkeypatch.setenv("HF_TOKEN", "x")
+    monkeypatch.delenv("CLAIR_OBSCUR_EXE", raising=False)
     class _F:
         class model:
-            name = "pollinations/flux"
-    pick = fatih_hoca.select(needs_image=True, failures=[_F()])
-    from fatih_hoca.types import SelectionFailure
-    assert isinstance(pick, SelectionFailure)
+            name = "huggingface/flux-schnell"
+    pick = fatih_hoca.select(needs_image=True, quality_tier="quality",
+                             failures=[_F()])
+    assert isinstance(pick, Pick)
+    assert pick.model.name == "pollinations/flux"
 
 
 def test_select_needs_image_accepts_plain_name_strings(monkeypatch):
-    monkeypatch.delenv("HF_TOKEN", raising=False)
-    from fatih_hoca.types import SelectionFailure
-    pick = fatih_hoca.select(needs_image=True, failures=["pollinations/flux"])
-    assert isinstance(pick, SelectionFailure)
+    monkeypatch.setenv("HF_TOKEN", "x")
+    monkeypatch.delenv("CLAIR_OBSCUR_EXE", raising=False)
+    pick = fatih_hoca.select(needs_image=True, quality_tier="quality",
+                             failures=["huggingface/flux-schnell"])
+    assert isinstance(pick, Pick)
+    assert pick.model.name == "pollinations/flux"
 
 
 def test_text_select_unchanged(monkeypatch):

@@ -7,7 +7,7 @@ name = "fatih_hoca"
 version = "0.1.0"
 description = "Model selection for a mixed local/cloud LLM fleet: 15-dimension scoring, swap budget, pressure-aware ranking."
 readme = "README.md"
-license = "MIT"
+license = "LicenseRef-PolyForm-Strict-1.0.0"
 authors = [{ name = "Sakir Cimen" }]
 keywords = ["llm", "model-selection", "llm-routing", "local-llm", "gpu", "scheduling", "kutai"]
 classifiers = [

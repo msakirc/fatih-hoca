@@ -27,3 +27,18 @@ def _isolated_registry_store(tmp_path):
     registry_store.set_db_path(str(db_path))
     yield
     registry_store.close()
+
+
+@pytest.fixture(autouse=True)
+def _no_machine_image_backend(monkeypatch):
+    """dabidabi loads the repo .env at import, so a developer's real local
+    image backend (CLAIR_OBSCUR_EXE) leaks into every test — and on an idle
+    GPU it legitimately wins image selection, flipping cloud-ranking tests by
+    machine state. Tests opt in to a local backend explicitly (the real_exe
+    fixtures set CLAIR_OBSCUR_EXE themselves, after this runs). Same for the
+    checkout dir: with it set, the weights-present gate would read the
+    developer's real ComfyUI models folder."""
+    monkeypatch.delenv("CLAIR_OBSCUR_EXE", raising=False)
+    monkeypatch.delenv("CLAIR_OBSCUR_DIR", raising=False)
+    monkeypatch.delenv("CLAIR_OBSCUR_MODEL", raising=False)
+    monkeypatch.delenv("CLAIR_OBSCUR_BACKEND", raising=False)

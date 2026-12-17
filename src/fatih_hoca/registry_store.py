@@ -12,9 +12,25 @@ Public API mirrors what `fatih_hoca/registry.py` exposed via the JSON
 file (mark_dead, is_dead, revive) plus the new provider-level helpers
 (mark_provider_dead, is_provider_dead, revive_provider) and per-cause
 policy lookup. All writes append a row to `registry_events` for audit.
+
+Event-loop contract (2026-12-14, m92 wedge):
+  * READS (is_dead, is_provider_dead, get_*, list_*) are safe on the event
+    loop: WAL readers never wait on the write lock, and they use their own
+    connection so a writer stuck in busy-wait can't hold the connection
+    mutex against them. Reads never write — TTL expiry is evaluated at read
+    time and persisted later by ``sweep_expired``.
+  * WRITES block on the SQLite write lock for up to ``_BUSY_TIMEOUT_S`` and
+    therefore MUST NOT run on an event-loop thread: KutAI's aiosqlite
+    writers hold that lock across awaits (BEGIN IMMEDIATE ... COMMIT), so a
+    sync write on the loop waits for a holder that needs the frozen loop to
+    commit — a self-deadlock broken only by the timeout. Writes raise
+    ``RegistryWriteOnLoopError`` when called from a thread running a loop;
+    async callers use ``asyncio.to_thread`` (or ModelRegistry's ``*_async``).
 """
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 import os
 import sqlite3
@@ -83,35 +99,47 @@ _ADAPTIVE_CAUSES = {"auth", "server_error"}
 
 
 # ── Connection management ────────────────────────────────────────────────
-_conn: sqlite3.Connection | None = None
+# Two connections on purpose. SQLite serialises all use of ONE connection
+# behind its mutex, including the busy-wait inside a blocked write — so a
+# shared conn would let a worker thread waiting on the write lock stall the
+# loop's hot-path is_dead() reads for the full busy timeout.
+_BUSY_TIMEOUT_S = 60.0
+_conn: sqlite3.Connection | None = None      # reads (loop-safe)
+_wconn: sqlite3.Connection | None = None     # writes (off-loop only)
 _conn_lock = threading.RLock()
+_write_lock = threading.Lock()               # one writer at a time on _wconn
 _db_path: str | None = None
 
 
-def set_db_path(path: str) -> None:
+class RegistryWriteOnLoopError(RuntimeError):
+    """A blocking registry_store write was attempted on an event-loop thread."""
+
+
+def _close_all() -> None:
+    global _conn, _wconn
+    with _conn_lock:
+        for c in (_conn, _wconn):
+            if c is not None:
+                try:
+                    c.close()
+                except Exception:
+                    pass
+        _conn = None
+        _wconn = None
+
+
+def set_db_path(path: str | None) -> None:
     """Override DB path. Closes any existing connection. Tests use this
     to point at a tmp_path. In production the default (DB_PATH) wins."""
-    global _conn, _db_path
+    global _db_path
     with _conn_lock:
-        if _conn is not None:
-            try:
-                _conn.close()
-            except Exception:
-                pass
-            _conn = None
+        _close_all()
         _db_path = path
 
 
 def close() -> None:
-    """Close the singleton connection. Tests use between cases."""
-    global _conn
-    with _conn_lock:
-        if _conn is not None:
-            try:
-                _conn.close()
-            except Exception:
-                pass
-            _conn = None
+    """Close the singleton connections. Tests use between cases."""
+    _close_all()
 
 
 def _resolve_db_path() -> str:
@@ -123,24 +151,66 @@ def _resolve_db_path() -> str:
     return DB_PATH
 
 
+def _open_conn() -> sqlite3.Connection:
+    conn = sqlite3.connect(
+        _resolve_db_path(),
+        isolation_level=None,  # autocommit; writes use explicit BEGIN IMMEDIATE
+        check_same_thread=False,
+        timeout=_BUSY_TIMEOUT_S,
+    )
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute(f"PRAGMA busy_timeout={int(_BUSY_TIMEOUT_S * 1000)}")
+    _ensure_schema(conn)
+    return conn
+
+
 def _get_conn() -> sqlite3.Connection:
-    """Lazy singleton. WAL + 60s busy_timeout match connect_aux pragmas."""
+    """Lazy read singleton. WAL + busy_timeout match connect_aux pragmas."""
     global _conn
     with _conn_lock:
         if _conn is None:
-            path = _resolve_db_path()
-            _conn = sqlite3.connect(
-                path,
-                isolation_level=None,  # autocommit; explicit BEGIN where needed
-                check_same_thread=False,
-                timeout=60.0,
-            )
-            _conn.row_factory = sqlite3.Row
-            _conn.execute("PRAGMA journal_mode=WAL")
-            _conn.execute("PRAGMA synchronous=NORMAL")
-            _conn.execute("PRAGMA busy_timeout=60000")
-            _ensure_schema(_conn)
+            _conn = _open_conn()
         return _conn
+
+
+def _get_write_conn() -> sqlite3.Connection:
+    """Lazy write singleton — only ever used under ``_write_tx``."""
+    global _wconn
+    with _conn_lock:
+        if _wconn is None:
+            _wconn = _open_conn()
+        return _wconn
+
+
+def _assert_off_loop(op: str) -> None:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return  # no loop on this thread — blocking is fine
+    raise RegistryWriteOnLoopError(
+        f"registry_store.{op} blocks on the SQLite write lock (busy_timeout "
+        f"{_BUSY_TIMEOUT_S:.0f}s) and must not run on an event-loop thread — "
+        f"an aiosqlite writer holding the lock across an await can only "
+        f"COMMIT once the loop runs again. Call it via asyncio.to_thread "
+        f"(or ModelRegistry's *_async methods)."
+    )
+
+
+@contextlib.contextmanager
+def _write_tx(op: str):
+    """Atomic write transaction on the write conn, off the event loop."""
+    _assert_off_loop(op)
+    with _write_lock:
+        conn = _get_write_conn()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield conn
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+        conn.execute("COMMIT")
 
 
 def _ensure_schema(conn: sqlite3.Connection) -> None:
@@ -236,15 +306,25 @@ def register_model(
 ) -> None:
     """Idempotent register. Inserts as active=alive on first sight.
     Subsequent calls are no-ops — does NOT revive a dead row."""
-    if not litellm_name or not provider:
+    register_models([(litellm_name, provider, source)])
+
+
+def register_models(rows) -> None:
+    """Bulk idempotent register of ``(litellm_name, provider, source)`` rows
+    in ONE write transaction (one lock acquisition for a whole catalog /
+    discovery pass instead of one per model). Same semantics as
+    ``register_model``: first source wins, never revives a dead row."""
+    _assert_off_loop("register_models")
+    rows = [(ln, p, s) for ln, p, s in rows if ln and p]
+    if not rows:
         return
-    conn = _get_conn()
-    conn.execute(
-        "INSERT OR IGNORE INTO models "
-        "(litellm_name, provider, status, source) "
-        "VALUES (?, ?, 'active', ?)",
-        (litellm_name, provider, source),
-    )
+    with _write_tx("register_models") as conn:
+        conn.executemany(
+            "INSERT OR IGNORE INTO models "
+            "(litellm_name, provider, status, source) "
+            "VALUES (?, ?, 'active', ?)",
+            rows,
+        )
 
 
 def mark_dead(
@@ -261,6 +341,7 @@ def mark_dead(
     Unknown causes treated as '404_permanent' for safety (24h TTL,
     auto-revivable). Caller should always pass a known cause.
     """
+    _assert_off_loop("mark_dead")
     if not litellm_name:
         return
     if cause not in CAUSE_POLICY:
@@ -268,38 +349,38 @@ def mark_dead(
         cause = "404_permanent"
     now_epoch = time.time()
     now_iso = _now_iso()
-    conn = _get_conn()
-    # Adaptive-TTL causes (auth, server_error) escalate on remark inside
-    # the lookback window — sustained failures stay out longer, single
-    # false positives heal at base TTL. No column added; audit trail
-    # via registry_events is the source of truth.
-    base_ttl = CAUSE_POLICY[cause].get("ttl_seconds")
-    if base_ttl is not None and cause in _ADAPTIVE_CAUSES:
-        effective_ttl: int | None = _adaptive_ttl(
-            conn, litellm_name, cause, int(base_ttl),
-        )
-    else:
-        effective_ttl = base_ttl
-    expires_at = _expires_at_for(cause, now_epoch, ttl_override=effective_ttl)
     # Provider field required on the row. If model unknown to registry,
     # derive provider from the litellm_name's first path segment — it's
     # the same convention used everywhere else in the codebase
     # (provider/model[/sub-vendor]).
     provider = litellm_name.split("/")[0] if "/" in litellm_name else "unknown"
-    # UPSERT preserves first_seen_at + provider on existing rows.
-    conn.execute(
-        "INSERT INTO models (litellm_name, provider, status, cause, "
-        "marked_at, expires_at, source) "
-        "VALUES (?, ?, 'dead', ?, ?, ?, 'runtime') "
-        "ON CONFLICT(litellm_name) DO UPDATE SET "
-        "status='dead', cause=excluded.cause, "
-        "marked_at=excluded.marked_at, expires_at=excluded.expires_at",
-        (litellm_name, provider, cause, now_iso, expires_at),
-    )
-    _emit_event(
-        conn, "model", litellm_name, "mark_dead",
-        cause=cause, actor=actor, payload=payload,
-    )
+    with _write_tx("mark_dead") as conn:
+        # Adaptive-TTL causes (auth, server_error) escalate on remark inside
+        # the lookback window — sustained failures stay out longer, single
+        # false positives heal at base TTL. No column added; audit trail
+        # via registry_events is the source of truth.
+        base_ttl = CAUSE_POLICY[cause].get("ttl_seconds")
+        if base_ttl is not None and cause in _ADAPTIVE_CAUSES:
+            effective_ttl: int | None = _adaptive_ttl(
+                conn, litellm_name, cause, int(base_ttl),
+            )
+        else:
+            effective_ttl = base_ttl
+        expires_at = _expires_at_for(cause, now_epoch, ttl_override=effective_ttl)
+        # UPSERT preserves first_seen_at + provider on existing rows.
+        conn.execute(
+            "INSERT INTO models (litellm_name, provider, status, cause, "
+            "marked_at, expires_at, source) "
+            "VALUES (?, ?, 'dead', ?, ?, ?, 'runtime') "
+            "ON CONFLICT(litellm_name) DO UPDATE SET "
+            "status='dead', cause=excluded.cause, "
+            "marked_at=excluded.marked_at, expires_at=excluded.expires_at",
+            (litellm_name, provider, cause, now_iso, expires_at),
+        )
+        _emit_event(
+            conn, "model", litellm_name, "mark_dead",
+            cause=cause, actor=actor, payload=payload,
+        )
     logger.warning(
         "registry: marked dead %s — cause=%s, expires_at=%s, actor=%s",
         litellm_name, cause, expires_at or "never", actor,
@@ -308,8 +389,10 @@ def mark_dead(
 
 def is_dead(identifier: str) -> bool:
     """True iff the model is in the dead-set AND its expiry hasn't passed.
-    Auto-revives expired rows (status='active', revived_at=now, cause='auto_expiry')
-    and emits a revive event so the audit trail captures the transition.
+
+    Pure read — safe on the event loop (selector eligibility hot path). A
+    row whose TTL elapsed reads as alive immediately; ``sweep_expired``
+    persists the status flip + audit event later, off the loop.
     """
     if not identifier:
         return False
@@ -326,24 +409,36 @@ def is_dead(identifier: str) -> bool:
     if expires_at is None:
         # No TTL = manual revive only. Stays dead until /revive.
         return True
-    if expires_at > _now_iso():
-        return True
-    # TTL elapsed — auto-revive in place.
-    _auto_revive(conn, identifier)
-    return False
+    return expires_at > _now_iso()
 
 
-def _auto_revive(conn: sqlite3.Connection, litellm_name: str) -> None:
+def sweep_expired() -> list[str]:
+    """Persist TTL expiry: flip dead rows whose ``expires_at`` passed back to
+    active and emit a ``revive`` (cause='auto_expiry') audit event per row,
+    carrying the original expiry in the payload. ``is_dead`` already treats
+    such rows as alive, so this only brings the stored status + audit trail
+    in line. Write — call off the event loop. Returns the revived names."""
+    _assert_off_loop("sweep_expired")
     now_iso = _now_iso()
-    conn.execute(
-        "UPDATE models SET status='active', revived_at=?, cause=NULL, "
-        "expires_at=NULL WHERE litellm_name=?",
-        (now_iso, litellm_name),
-    )
-    _emit_event(
-        conn, "model", litellm_name, "revive",
-        cause="auto_expiry", actor="auto",
-    )
+    with _write_tx("sweep_expired") as conn:
+        rows = conn.execute(
+            "SELECT litellm_name, cause, expires_at FROM models "
+            "WHERE status='dead' AND expires_at IS NOT NULL AND expires_at <= ?",
+            (now_iso,),
+        ).fetchall()
+        for r in rows:
+            conn.execute(
+                "UPDATE models SET status='active', revived_at=?, cause=NULL, "
+                "expires_at=NULL WHERE litellm_name=?",
+                (now_iso, r["litellm_name"]),
+            )
+            _emit_event(
+                conn, "model", r["litellm_name"], "revive",
+                cause="auto_expiry", actor="auto",
+                payload={"expired_cause": r["cause"],
+                         "expires_at": r["expires_at"]},
+            )
+    return [r["litellm_name"] for r in rows]
 
 
 def revive(litellm_name: str, actor: str = "auto") -> None:
@@ -356,49 +451,60 @@ def revive(litellm_name: str, actor: str = "auto") -> None:
     the runtime call's 404 evidence outweigh discovery's weaker
     "appears in /v1/models" hint until the TTL elapses naturally.
     """
+    _assert_off_loop("revive")
     if not litellm_name:
         return
-    conn = _get_conn()
-    row = conn.execute(
-        "SELECT status, cause FROM models WHERE litellm_name = ?",
-        (litellm_name,),
+    # Cheap pre-check on the read conn: the common case (discovery revive of
+    # an already-alive id) never takes the write lock.
+    pre = _get_conn().execute(
+        "SELECT status FROM models WHERE litellm_name = ?", (litellm_name,),
     ).fetchone()
-    if row is None or row["status"] == "active":
+    if pre is None or pre["status"] == "active":
         return
-    cause = row["cause"]
-    policy = CAUSE_POLICY.get(cause or "", {})
-    # actor=="auto" is reserved for unattended sources (discovery refresh,
-    # TTL expiry sweeps). manual_revive=True blocks those — only an
-    # operator-initiated revive (any non-"auto" actor: telegram passes
-    # "user", direct CLI passes "manual") overrides. Lets the runtime
-    # call's 404_permanent evidence outweigh discovery's weaker /v1/models
-    # listing until the 24h TTL elapses naturally.
-    if policy.get("manual_revive", False) and actor == "auto":
-        logger.debug(
-            "registry: revive(%s) ignored — cause=%s requires non-auto actor "
-            "(got actor=auto); operator /revive overrides",
-            litellm_name, cause,
+    with _write_tx("revive") as conn:
+        row = conn.execute(
+            "SELECT status, cause FROM models WHERE litellm_name = ?",
+            (litellm_name,),
+        ).fetchone()
+        if row is None or row["status"] == "active":
+            return
+        cause = row["cause"]
+        policy = CAUSE_POLICY.get(cause or "", {})
+        # actor=="auto" is reserved for unattended sources (discovery refresh,
+        # TTL expiry sweeps). manual_revive=True blocks those — only an
+        # operator-initiated revive (any non-"auto" actor: telegram passes
+        # "user", direct CLI passes "manual") overrides. Lets the runtime
+        # call's 404_permanent evidence outweigh discovery's weaker /v1/models
+        # listing until the 24h TTL elapses naturally.
+        if policy.get("manual_revive", False) and actor == "auto":
+            logger.debug(
+                "registry: revive(%s) ignored — cause=%s requires non-auto actor "
+                "(got actor=auto); operator /revive overrides",
+                litellm_name, cause,
+            )
+            return
+        conn.execute(
+            "UPDATE models SET status='active', revived_at=?, cause=NULL, "
+            "expires_at=NULL WHERE litellm_name=?",
+            (_now_iso(), litellm_name),
         )
-        return
-    conn.execute(
-        "UPDATE models SET status='active', revived_at=?, cause=NULL, "
-        "expires_at=NULL WHERE litellm_name=?",
-        (_now_iso(), litellm_name),
-    )
-    _emit_event(conn, "model", litellm_name, "revive", actor=actor)
+        _emit_event(conn, "model", litellm_name, "revive", actor=actor)
     logger.info("registry: revived %s (actor=%s)", litellm_name, actor)
 
 
 def get_model_cause(litellm_name: str) -> str | None:
-    """Diagnostic — return cause for currently-dead model, else None."""
+    """Diagnostic — return cause for currently-dead model, else None.
+    Same liveness rule as ``is_dead`` (an elapsed TTL reads as alive)."""
     if not litellm_name:
         return None
     conn = _get_conn()
     row = conn.execute(
-        "SELECT status, cause FROM models WHERE litellm_name = ?",
+        "SELECT status, cause, expires_at FROM models WHERE litellm_name = ?",
         (litellm_name,),
     ).fetchone()
     if row is None or row["status"] != "dead":
+        return None
+    if row["expires_at"] is not None and row["expires_at"] <= _now_iso():
         return None
     return row["cause"]
 
@@ -422,20 +528,21 @@ def list_dead() -> list[dict]:
 def register_provider(name: str, key_hash: str | None = None) -> None:
     """Idempotent register. Records key_hash so rotation detection can
     notice a changed key on next boot."""
+    _assert_off_loop("register_provider")
     if not name:
         return
-    conn = _get_conn()
-    if key_hash is None:
-        conn.execute(
-            "INSERT OR IGNORE INTO providers (name, status) VALUES (?, 'active')",
-            (name,),
-        )
-    else:
-        conn.execute(
-            "INSERT INTO providers (name, status, key_hash) VALUES (?, 'active', ?) "
-            "ON CONFLICT(name) DO UPDATE SET key_hash=excluded.key_hash",
-            (name, key_hash),
-        )
+    with _write_tx("register_provider") as conn:
+        if key_hash is None:
+            conn.execute(
+                "INSERT OR IGNORE INTO providers (name, status) VALUES (?, 'active')",
+                (name,),
+            )
+        else:
+            conn.execute(
+                "INSERT INTO providers (name, status, key_hash) VALUES (?, 'active', ?) "
+                "ON CONFLICT(name) DO UPDATE SET key_hash=excluded.key_hash",
+                (name, key_hash),
+            )
 
 
 def mark_provider_dead(
@@ -452,6 +559,7 @@ def mark_provider_dead(
     the key. .env mtime watcher (separate concern) can also auto-trigger
     revive on key change.
     """
+    _assert_off_loop("mark_provider_dead")
     if not provider:
         return
     if cause not in CAUSE_POLICY:
@@ -461,18 +569,18 @@ def mark_provider_dead(
         )
         cause = "auth"
     now_iso = _now_iso()
-    conn = _get_conn()
-    conn.execute(
-        "INSERT INTO providers (name, status, cause, marked_at) "
-        "VALUES (?, 'dead', ?, ?) "
-        "ON CONFLICT(name) DO UPDATE SET "
-        "status='dead', cause=excluded.cause, marked_at=excluded.marked_at",
-        (provider, cause, now_iso),
-    )
-    _emit_event(
-        conn, "provider", provider, "mark_dead",
-        cause=cause, actor=actor, payload=payload,
-    )
+    with _write_tx("mark_provider_dead") as conn:
+        conn.execute(
+            "INSERT INTO providers (name, status, cause, marked_at) "
+            "VALUES (?, 'dead', ?, ?) "
+            "ON CONFLICT(name) DO UPDATE SET "
+            "status='dead', cause=excluded.cause, marked_at=excluded.marked_at",
+            (provider, cause, now_iso),
+        )
+        _emit_event(
+            conn, "provider", provider, "mark_dead",
+            cause=cause, actor=actor, payload=payload,
+        )
     logger.warning(
         "registry: marked PROVIDER dead %s — cause=%s, actor=%s",
         provider, cause, actor,
@@ -504,20 +612,27 @@ def list_dead_providers() -> list[dict]:
 
 def revive_provider(provider: str, actor: str = "auto") -> None:
     """Mark provider alive. Idempotent."""
+    _assert_off_loop("revive_provider")
     if not provider:
         return
-    conn = _get_conn()
-    row = conn.execute(
+    # Read-conn pre-check: the common already-alive case takes no write lock.
+    pre = _get_conn().execute(
         "SELECT status FROM providers WHERE name = ?", (provider,),
     ).fetchone()
-    if row is None or row["status"] == "active":
+    if pre is None or pre["status"] == "active":
         return
-    conn.execute(
-        "UPDATE providers SET status='active', revived_at=?, cause=NULL "
-        "WHERE name=?",
-        (_now_iso(), provider),
-    )
-    _emit_event(conn, "provider", provider, "revive", actor=actor)
+    with _write_tx("revive_provider") as conn:
+        row = conn.execute(
+            "SELECT status FROM providers WHERE name = ?", (provider,),
+        ).fetchone()
+        if row is None or row["status"] == "active":
+            return
+        conn.execute(
+            "UPDATE providers SET status='active', revived_at=?, cause=NULL "
+            "WHERE name=?",
+            (_now_iso(), provider),
+        )
+        _emit_event(conn, "provider", provider, "revive", actor=actor)
     logger.info("registry: revived PROVIDER %s (actor=%s)", provider, actor)
 
 

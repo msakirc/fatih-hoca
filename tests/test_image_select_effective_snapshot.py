@@ -157,15 +157,16 @@ def test_llm_loaded_allowance_revived_via_client(monkeypatch, real_exe):
     """The +4000 llama-unload allowance read local.model_name off the
     SINGLETON, where it is permanently None in prod (push_local_state goes
     to the sidecar) — dead code. With the merged view, a client-side loaded
-    llama grants the allowance: free 2500 + 4000 >= 4500 → local eligible
-    (all cloud failed → local is picked instead of SelectionFailure)."""
+    llama grants the allowance: free 1000 + 4000 >= 2500 → local eligible
+    (all cloud failed → local is picked instead of SelectionFailure). Free
+    1000 alone is below the need, so only the allowance can admit it."""
     from nerd_herd.types import LocalModelState, SystemSnapshot
     _set_client(monkeypatch, SystemSnapshot(
-        vram_available_mb=2500,
+        vram_available_mb=1000,
         local=LocalModelState(model_name="qwen2.5"),
     ))
     monkeypatch.setattr("fatih_hoca.image_select._snapshot",
-                        lambda: _singleton_snap(vram_mb=2500))
+                        lambda: _singleton_snap(vram_mb=1000))
     monkeypatch.setenv("HF_TOKEN", "x")
     pick = select_image(quality_tier="quality",
                         failures=["huggingface/flux-schnell",

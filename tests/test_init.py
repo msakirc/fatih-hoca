@@ -2,6 +2,8 @@
 """Tests for the fatih_hoca public API: init(), select(), all_models()."""
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 from unittest.mock import MagicMock
 
@@ -268,7 +270,8 @@ async def test_init_disables_provider_when_discovery_auth_fails(monkeypatch, tmp
     monkeypatch.setattr(fatih_hoca, "_run_cloud_discovery", _fake_refresh)
 
     alerts: list = []
-    fatih_hoca.init(
+    await asyncio.to_thread(
+        fatih_hoca.init,
         api_keys={"groq": "g", "openai": "o"},
         cloud_cache_dir=str(tmp_path / "cache"),
         cloud_alert_state_path=str(tmp_path / "throttle.json"),
@@ -322,7 +325,8 @@ async def test_init_does_not_mark_dead_yaml_models_missing_from_discovery(
 
     monkeypatch.setattr(fatih_hoca, "_run_cloud_discovery", _fake_refresh)
 
-    fatih_hoca.init(
+    await asyncio.to_thread(
+        fatih_hoca.init,
         api_keys={"openai": "k"},
         cloud_cache_dir=str(tmp_path / "cache"),
         cloud_alert_state_path=str(tmp_path / "throttle.json"),
@@ -340,7 +344,8 @@ async def test_init_does_not_mark_dead_yaml_models_missing_from_discovery(
 
     # Re-run discovery cross-check by re-init-ing — yaml entry must NOT
     # be marked dead just because it's missing from /models.
-    fatih_hoca.init(
+    await asyncio.to_thread(
+        fatih_hoca.init,
         api_keys={"openai": "k"},
         cloud_cache_dir=str(tmp_path / "cache"),
         cloud_alert_state_path=str(tmp_path / "throttle.json"),
@@ -375,7 +380,8 @@ async def test_init_revives_previously_dead_id_when_back_in_discovery(
         return fake_results
 
     monkeypatch.setattr(fatih_hoca, "_run_cloud_discovery", _fake_refresh)
-    fatih_hoca.init(
+    await asyncio.to_thread(
+        fatih_hoca.init,
         api_keys={"openai": "k"},
         cloud_cache_dir=str(tmp_path / "cache"),
         cloud_alert_state_path=str(tmp_path / "throttle.json"),
@@ -386,10 +392,11 @@ async def test_init_revives_previously_dead_id_when_back_in_discovery(
     # 404_permanent is intentionally NOT revivable by discovery
     # (manual_revive=True since 2026-05-03) — operator must /revive to
     # override the runtime call's evidence; otherwise 24h TTL handles it.
-    fatih_hoca._registry.mark_dead("openai/gpt-4o", cause="404_transient")
+    await fatih_hoca._registry.mark_dead_async("openai/gpt-4o", cause="404_transient")
     assert fatih_hoca._registry.is_dead("openai/gpt-4o")
 
-    fatih_hoca.init(
+    await asyncio.to_thread(
+        fatih_hoca.init,
         api_keys={"openai": "k"},
         cloud_cache_dir=str(tmp_path / "cache"),
         cloud_alert_state_path=str(tmp_path / "throttle.json"),
@@ -421,7 +428,8 @@ async def test_init_boot_probe_marks_provider_dead_on_auth_fail(
         }
     monkeypatch.setattr(fatih_hoca, "_run_cloud_discovery", _fake_refresh)
 
-    fatih_hoca.init(
+    await asyncio.to_thread(
+        fatih_hoca.init,
         api_keys={"groq": "bad-key"},
         cloud_cache_dir=str(tmp_path / "cache"),
         cloud_alert_state_path=str(tmp_path / "throttle.json"),
@@ -441,7 +449,9 @@ async def test_init_boot_probe_revives_provider_when_auth_recovers(
     import fatih_hoca
 
     # Pre-seed the provider as dead.
-    registry_store.mark_provider_dead("groq", cause="auth", actor="test_setup")
+    await asyncio.to_thread(
+        registry_store.mark_provider_dead, "groq", cause="auth", actor="test_setup",
+    )
     assert registry_store.is_provider_dead("groq") is True
 
     async def _fake_refresh(api_keys):
@@ -452,7 +462,8 @@ async def test_init_boot_probe_revives_provider_when_auth_recovers(
         }
     monkeypatch.setattr(fatih_hoca, "_run_cloud_discovery", _fake_refresh)
 
-    fatih_hoca.init(
+    await asyncio.to_thread(
+        fatih_hoca.init,
         api_keys={"groq": "good-key"},
         cloud_cache_dir=str(tmp_path / "cache"),
         cloud_alert_state_path=str(tmp_path / "throttle.json"),
@@ -473,10 +484,13 @@ async def test_init_key_rotation_revives_provider(monkeypatch, tmp_path):
     # Pre-seed: persisted hash matches OLD key + provider currently dead.
     old_key = "old-bad-key"
     new_key = "new-good-key"
-    registry_store.register_provider(
+    await asyncio.to_thread(
+        registry_store.register_provider,
         "groq", key_hash=registry_store.hash_key(old_key),
     )
-    registry_store.mark_provider_dead("groq", cause="auth", actor="test_setup")
+    await asyncio.to_thread(
+        registry_store.mark_provider_dead, "groq", cause="auth", actor="test_setup",
+    )
 
     # Simulate "restart with new key, but discovery still failing"
     # (e.g. probe hits a transient network issue). Key rotation alone
@@ -490,7 +504,8 @@ async def test_init_key_rotation_revives_provider(monkeypatch, tmp_path):
         }
     monkeypatch.setattr(fatih_hoca, "_run_cloud_discovery", _fake_refresh)
 
-    fatih_hoca.init(
+    await asyncio.to_thread(
+        fatih_hoca.init,
         api_keys={"groq": new_key},
         cloud_cache_dir=str(tmp_path / "cache"),
         cloud_alert_state_path=str(tmp_path / "throttle.json"),
@@ -510,10 +525,13 @@ async def test_init_unchanged_key_no_revive(monkeypatch, tmp_path):
     import fatih_hoca
 
     same_key = "same-key"
-    registry_store.register_provider(
+    await asyncio.to_thread(
+        registry_store.register_provider,
         "groq", key_hash=registry_store.hash_key(same_key),
     )
-    registry_store.mark_provider_dead("groq", cause="auth", actor="test_setup")
+    await asyncio.to_thread(
+        registry_store.mark_provider_dead, "groq", cause="auth", actor="test_setup",
+    )
 
     async def _fake_refresh(api_keys):
         return {
@@ -524,7 +542,8 @@ async def test_init_unchanged_key_no_revive(monkeypatch, tmp_path):
         }
     monkeypatch.setattr(fatih_hoca, "_run_cloud_discovery", _fake_refresh)
 
-    fatih_hoca.init(
+    await asyncio.to_thread(
+        fatih_hoca.init,
         api_keys={"groq": same_key},
         cloud_cache_dir=str(tmp_path / "cache"),
         cloud_alert_state_path=str(tmp_path / "throttle.json"),
@@ -586,7 +605,8 @@ async def test_discovery_pre_registers_models_with_source_discovery(
         return fake_results
     monkeypatch.setattr(fatih_hoca, "_run_cloud_discovery", _fake_refresh)
 
-    fatih_hoca.init(
+    await asyncio.to_thread(
+        fatih_hoca.init,
         api_keys={"openai": "k"},
         cloud_cache_dir=str(tmp_path / "cache"),
         cloud_alert_state_path=str(tmp_path / "throttle.json"),
